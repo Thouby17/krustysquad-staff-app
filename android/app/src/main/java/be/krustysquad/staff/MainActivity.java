@@ -37,6 +37,8 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         isForeground = true;
+        // v1.13 : l'écran est rouvert — le rappel posé après une mise à jour n'a plus lieu d'être.
+        try { androidx.core.app.NotificationManagerCompat.from(this).cancel(BootReceiver.NOTIF_ROUVRIR_ID); } catch (Exception ignored) { }
 
         // ⭐⭐ LE CONTRÔLE DE MISE À JOUR AUSSI ICI, ET C'EST DÉCISIF (v1.6).
         //
