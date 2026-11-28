@@ -39,8 +39,14 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- Verdict de l'installateur d'Android (mise à jour par l'app elle-même, v1.12). -->
+        <receiver
+            android:name=".UpdateInstaller$Resultat"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

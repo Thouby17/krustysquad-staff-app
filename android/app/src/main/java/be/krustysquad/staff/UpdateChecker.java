@@ -2,6 +2,7 @@ package be.krustysquad.staff;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.util.Log;
@@ -17,6 +18,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Calendar;
+import java.util.TimeZone;
 
 /**
  * Mise à jour de l'app en 2 gestes pour le restaurateur.
@@ -24,9 +27,11 @@ import java.net.URL;
  * Au lancement, on lit https://<site>/staff-app-version.json :
  *   { "versionCode": 3, "versionName": "1.5", "url": "https://<site>/staff-app.apk" }
  * Si versionCode > celui de l'app installée, on propose « Mettre à jour » :
- * téléchargement de l'APK dans le cache, puis ouverture de l'installateur
- * Android (le système demande une confirmation « Installer » — obligatoire
- * pour toute app hors Play Store, impossible à contourner).
+ * téléchargement de l'APK dans le cache, puis installation par l'app elle-même
+ * (`UpdateInstaller`). ⭐ v1.12 : depuis Android 12, une app qui est son propre
+ * installateur peut s'installer SANS confirmation — la première fois par ce
+ * chemin, Android demande encore « Installer » ; ensuite `verifierAuRepos`
+ * (appelée par le service, le matin, sans commande en attente) suffit.
  *
  * Prérequis : les APK doivent être signés avec la MÊME clé permanente
  * (voir signingConfigs dans build.gradle) — sinon Android refuse l'installation
@@ -88,6 +93,66 @@ final class UpdateChecker {
                 });
             } catch (Exception e) {
                 Log.w(TAG, "Vérification de mise à jour impossible : " + e);
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ── ⭐ LA MISE À JOUR AU REPOS (v1.12, 28/11/2026) ─────────────────────
+    //
+    // Appelée par le service de fond. Elle installe SANS personne, mais
+    // seulement quand c'est sans risque pour un service :
+    //   · Android 12+ ET l'app est son propre installateur (sinon Android
+    //     exigerait une confirmation à laquelle personne ne répondrait) ;
+    //   · entre 4 h et 10 h, heure de Bruxelles (restaurants fermés) ;
+    //   · aucune commande en attente sur la tablette.
+    // ⛔ Une installation REMPLACE l'application : l'écran se ferme. Le service
+    // repart tout seul (BootReceiver, MY_PACKAGE_REPLACED) ; l'écran, lui, se
+    // rouvre d'un toucher — d'où la fenêtre du matin.
+    private static long dernierReposMs = 0;
+    private static long dernierAvisInstallateurMs = 0;
+
+    static boolean heureCalme() {
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("Europe/Brussels"));
+        int h = c.get(Calendar.HOUR_OF_DAY);
+        return h >= 4 && h < 10;
+    }
+
+    static void verifierAuRepos(Context ctx, boolean commandesEnAttente) {
+        long now = System.currentTimeMillis();
+        if (now - dernierReposMs < 60 * 60_000) return; // au plus une fois par heure
+        if (!heureCalme() || commandesEnAttente) return;
+        dernierReposMs = now;
+        final Context app = ctx.getApplicationContext();
+        Thread t = new Thread(() -> {
+            try {
+                JSONObject info = fetchVersionInfo();
+                if (info == null) return;
+                int remoteCode = info.optInt("versionCode", 0);
+                String apkUrl = info.optString("url", OrderWatchService.BASE_URL + "/staff-app.apk");
+                if (!apkUrl.startsWith(OrderWatchService.BASE_URL + "/")) return; // même garde que le dialogue
+                if (remoteCode <= BuildConfig.VERSION_CODE) return;
+                if (!UpdateInstaller.silencePossible(app)) {
+                    // On le DIT une fois par jour : sans ça, « pourquoi la tablette
+                    // ne se met pas à jour seule ? » n'aurait pas de réponse.
+                    if (now - dernierAvisInstallateurMs > 24 * 60 * 60_000L) {
+                        dernierAvisInstallateurMs = now;
+                        NativeLog.envoyer(app, "maj_app", false, "silence impossible : installateur="
+                                + UpdateInstaller.installateurActuel(app) + " — confirmation a faire une fois");
+                    }
+                    return;
+                }
+                File apk = new File(app.getCacheDir(), "staff-app-update.apk");
+                String err = UpdateInstaller.telecharger(apkUrl, apk);
+                if (err != null) {
+                    NativeLog.envoyer(app, "maj_app", false, "telechargement : " + err);
+                    return;
+                }
+                NativeLog.envoyer(app, "maj_app", true, "installation au repos vers v" + remoteCode);
+                UpdateInstaller.installer(app, apk, "silence");
+            } catch (Exception e) {
+                NativeLog.envoyer(app, "maj_app", false, "au repos : " + e);
             }
         });
         t.setDaemon(true);
@@ -182,6 +247,29 @@ final class UpdateChecker {
                             .show();
                     return;
                 }
+                // ⭐ v1.12 : l'app installe ELLE-MÊME (elle devient son propre
+                // installateur — condition des mises à jour suivantes sans
+                // personne). Android demande encore une confirmation cette fois.
+                // (hors du fil principal : l'APK fait plusieurs Mo à recopier)
+                Thread inst = new Thread(() -> {
+                    try {
+                        UpdateInstaller.installer(activity, apk, "dialogue");
+                    } catch (Exception e) {
+                        Log.w(TAG, "Installateur interne refusé, repli sur l'écran d'installation", e);
+                        NativeLog.envoyer(activity, "maj_app", false, "installateur interne : " + e);
+                        activity.runOnUiThread(() -> ouvrirEcranInstallation(activity, apk));
+                    }
+                });
+                inst.setDaemon(true);
+                inst.start();
+            });
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** L'ancien chemin (v1.11 et avant) : l'écran d'installation d'Android. Repli seulement. */
+    private static void ouvrirEcranInstallation(Activity activity, File apk) {
                 try {
                     Uri uri = FileProvider.getUriForFile(
                             activity, activity.getPackageName() + ".fileprovider", apk);
@@ -192,9 +280,5 @@ final class UpdateChecker {
                 } catch (Exception e) {
                     Log.e(TAG, "Ouverture de l'installateur impossible", e);
                 }
-            });
-        });
-        t.setDaemon(true);
-        t.start();
     }
 }

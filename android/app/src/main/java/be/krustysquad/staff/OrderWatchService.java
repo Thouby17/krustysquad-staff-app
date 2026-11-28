@@ -49,6 +49,8 @@ public class OrderWatchService extends Service {
     // changer lors de la duplication pour un autre client).
     static final String BASE_URL = "https://krustysmash.be";
     private static final long POLL_MS = 20_000;
+    private static final long SIGNE_MS = 30 * 60_000;
+    private long dernierSigneMs = 0;
 
     /**
      * ⚠️ IDENTIFIANTS DE NOTIFICATION — HORS DE PORTÉE DES NUMÉROS DE COMMANDE.
@@ -183,6 +185,16 @@ public class OrderWatchService extends Service {
             // serveur en erreur et le JSON illisible se taisaient tous les trois.
             constaterEchec("Serveur injoignable");
         }
+        // ⭐ v1.12 — un signe de vie DU SERVICE (pas de la page) toutes les
+        // 30 min, et la mise à jour au repos (le matin, sans commande en attente).
+        long maintenant = System.currentTimeMillis();
+        if (maintenant - dernierSigneMs > SIGNE_MS) {
+            dernierSigneMs = maintenant;
+            NativeLog.envoyer(this, "service", true, "vivant avant-plan="
+                    + (MainActivity.isForeground ? "oui" : "non") + " en-attente=" + alerting.size()
+                    + (panneAffichee != null ? " panne=" + panneAffichee : ""));
+        }
+        try { UpdateChecker.verifierAuRepos(this, !alerting.isEmpty()); } catch (Exception ignored) { }
         handler.postDelayed(this::pollLoop, POLL_MS);
     }
 
@@ -376,6 +388,7 @@ public class OrderWatchService extends Service {
                     if (pending) {
                         stillPending.add(id);
                         alerting.add(id);
+                        tracerCommande(o, "au demarrage du service");
                         if (!MainActivity.isForeground) notifyNewOrder(o);
                     }
                     continue;
@@ -386,6 +399,7 @@ public class OrderWatchService extends Service {
                     if (!seenIds.contains(id)) { // nouvelle commande
                         seenIds.add(id);
                         alerting.add(id);
+                        tracerCommande(o, "nouvelle");
                     }
                     // Ré-alerte tant que la commande n'est pas prise en charge —
                     // MAIS seulement écran éteint / app pas au premier plan : quand
@@ -427,6 +441,17 @@ public class OrderWatchService extends Service {
         } finally {
             c.disconnect();
         }
+    }
+
+    /**
+     * ⭐ v1.12 — la trace qui manquait le 28/11 : le service a-t-il VU la
+     * commande, et qui sonne ? (le service si l'app est en fond, le site si
+     * elle est devant). Une fois par commande.
+     */
+    private void tracerCommande(JSONObject o, String quand) {
+        int numero = o.optInt("dailyNumber", o.optInt("id", 0));
+        NativeLog.envoyer(this, "service_alerte", true, "commande #" + numero + " vue (" + quand + ") sonne="
+                + (MainActivity.isForeground ? "site (app devant)" : "service (app en fond)"));
     }
 
     /** Retire la notification d'alarme d'une commande (prise en charge / disparue). */
