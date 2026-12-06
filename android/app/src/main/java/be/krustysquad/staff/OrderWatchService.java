@@ -49,6 +49,22 @@ public class OrderWatchService extends Service {
     // changer lors de la duplication pour un autre client).
     static final String BASE_URL = "https://krustysmash.be";
     private static final long POLL_MS = 20_000;
+    /**
+     * ⭐ v1.13 — APP DEVANT : UN TOUR TOUTES LES 2 MINUTES, PLUS TOUTES LES 20 s.
+     *
+     * Quand l'écran cuisine est ouvert, c'est la PAGE qui surveille (toutes les
+     * 4 s) et qui sonne ; ce service se taisait déjà pour ne pas doubler
+     * l'alarme — mais il interrogeait quand même le serveur toutes les 20 s.
+     * Mesuré chez Krusty le 05/12 : l'app pèse 85 % de la batterie, dont 72 %
+     * de processeur, tablette débranchée vide en ~3 h.
+     * ⇒ On garde un tour toutes les 2 min (il entretient la liste des commandes
+     * déjà vues et détecte la session expirée). ⚠️ Dès que l'app passe en fond,
+     * le rythme redevient 20 s au tour suivant (≤ 20 s). ⚠️ Après un tour RATÉ,
+     * on repasse à 20 s, pour que l'alarme de panne ne soit pas retardée de
+     * 3 × 2 min (premier échec vu en ≤ 2 min, alarme ~40 s plus tard).
+     */
+    private static final long POLL_AVANT_PLAN_MS = 2 * 60_000;
+    private long dernierTourMs = 0;
     private static final long SIGNE_MS = 30 * 60_000;
     private long dernierSigneMs = 0;
 
@@ -178,12 +194,20 @@ public class OrderWatchService extends Service {
     }
 
     private void pollLoop() {
-        try {
-            poll();
-        } catch (Exception e) {
-            // ⚠️ AVANT : `catch (Exception ignored) {}` — le réseau coupé, le
-            // serveur en erreur et le JSON illisible se taisaient tous les trois.
-            constaterEchec("Serveur injoignable");
+        long debut = System.currentTimeMillis();
+        boolean tourDu = !MainActivity.isForeground
+                || echecsConsecutifs > 0
+                || panneAffichee != null  // une panne affichée garde sa cadence de rappel (1 min)
+                || debut - dernierTourMs >= POLL_AVANT_PLAN_MS;
+        if (tourDu) {
+            dernierTourMs = debut;
+            try {
+                poll();
+            } catch (Exception e) {
+                // ⚠️ AVANT : `catch (Exception ignored) {}` — le réseau coupé, le
+                // serveur en erreur et le JSON illisible se taisaient tous les trois.
+                constaterEchec("Serveur injoignable");
+            }
         }
         // ⭐ v1.12 — un signe de vie DU SERVICE (pas de la page) toutes les
         // 30 min, et la mise à jour au repos (le matin, sans commande en attente).
